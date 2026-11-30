@@ -530,7 +530,7 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
     if (!currentRouteSig) { setDistanceNotes(['Select origin, destination and border crossing first.']); return; }
     setRecalculating(true);
     try {
-      const res = await computeLaneMiles(routeSource);
+      const res = await computeLaneMiles(routeSource, { force: true });
       milesSigRef.current = currentRouteSig;
       applyMilesResult(res);
     } finally {

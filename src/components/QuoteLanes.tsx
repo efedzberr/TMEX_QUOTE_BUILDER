@@ -570,7 +570,7 @@ export function QuoteLanes({
     if (!sig) { showDistanceNotes(['Select origin, destination and border crossing first.']); return; }
     setRecalcLaneId(lane.id);
     try {
-      const res = await computeLaneMiles(source);
+      const res = await computeLaneMiles(source, { force: true });
       milesSigRef.current[lane.id] = sig;
       if (editingId === lane.id) setEditData(prev => withMiles(prev, res));
       else if (editingPairedId === lane.id) setEditData2(prev => withMiles(prev, res));

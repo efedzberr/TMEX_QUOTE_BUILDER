@@ -44,15 +44,18 @@ async function resolveCity(cityText: string | null | undefined): Promise<CityRef
     .from('cities')
     .select('id, country_code, is_border_crossing_city')
     .ilike('city_full_name', text)
+    .order('is_border_crossing_city', { ascending: false })
+    .order('created_at', { ascending: true })
+    .order('id', { ascending: true })
     .limit(1);
   if (error || !data || data.length === 0) return null;
   return data[0] as CityRef;
 }
 
-async function getLegMiles(fromId: string, toId: string): Promise<number | null> {
+async function getLegMiles(fromId: string, toId: string, force = false): Promise<number | null> {
   if (fromId === toId) return 0;
   const { data, error } = await supabase.functions.invoke('get-lane-distance', {
-    body: { city_id: fromId, border_crossing_city_id: toId },
+    body: { city_id: fromId, border_crossing_city_id: toId, force },
   });
   if (error) { console.error('get-lane-distance error:', error); return null; }
   if (!data?.ok) { console.warn('get-lane-distance not-ok:', data?.error); return null; }
@@ -66,7 +69,8 @@ const isUS = (c: CityRef | null) => (c?.country_code || '').toUpperCase().starts
  * Computes the miles that apply to the lane according to its service type.
  * Returns null fields for legs that do not apply or could not be resolved.
  */
-export async function computeLaneMiles(l: Partial<RouteLike>): Promise<LaneMilesResult> {
+export async function computeLaneMiles(l: Partial<RouteLike>, opts: { force?: boolean } = {}): Promise<LaneMilesResult> {
+  const force = opts.force === true;
   const result: LaneMilesResult = { us_miles: null, mx_miles: null, notes: [] };
   const st = l.service_type || '';
   const [origin, destination] = await Promise.all([resolveCity(l.origin_city), resolveCity(l.destination_city)]);
@@ -75,7 +79,7 @@ export async function computeLaneMiles(l: Partial<RouteLike>): Promise<LaneMiles
 
   if (st === 'Domestic') {
     if (origin && destination) {
-      const m = await getLegMiles(origin.id, destination.id);
+      const m = await getLegMiles(origin.id, destination.id, force);
       if (m == null) result.notes.push('Distance could not be calculated; enter the miles manually.');
       else result.us_miles = m;
     }
@@ -91,7 +95,7 @@ export async function computeLaneMiles(l: Partial<RouteLike>): Promise<LaneMiles
     }
     // Same order as a regular lane (city first, border city second) so the stored distances are reused
     const [from, to] = origin.is_border_crossing_city && !destination.is_border_crossing_city ? [destination, origin] : [origin, destination];
-    const m = await getLegMiles(from.id, to.id);
+    const m = await getLegMiles(from.id, to.id, force);
     if (m == null) result.notes.push('Distance could not be calculated; enter the miles manually.');
     else if (mexican) result.mx_miles = m;
     else result.us_miles = m;
@@ -103,7 +107,7 @@ export async function computeLaneMiles(l: Partial<RouteLike>): Promise<LaneMiles
 
   const legFor = async (city: CityRef | null): Promise<number | null> => {
     if (!city || city.id === crossing.id) return null;
-    return getLegMiles(city.id, crossing.id);
+    return getLegMiles(city.id, crossing.id, force);
   };
 
   if (st === 'Loop') {
