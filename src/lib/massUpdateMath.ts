@@ -127,7 +127,8 @@ export function laneSectionState(lane: Partial<QuoteLane>): SectionState {
   }
 
   if (service === 'loop' || service === 'loop service') {
-    return { us: true, mx: !borderCrossingOnly, borderFee: borderCrossingOnly, borderFeeEditable: true, generalAccessorials: false };
+    // Loop - Border Crossing Only (Business Rules V3): the US portion is the one that counts
+    return { us: borderCrossingOnly, mx: !borderCrossingOnly, borderFee: true, borderFeeEditable: true, generalAccessorials: false };
   }
   if (service === 'domestic') {
     return { us: true, mx: false, borderFee: false, borderFeeEditable: false, generalAccessorials: false };
