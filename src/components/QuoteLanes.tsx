@@ -195,6 +195,10 @@ export function QuoteLanes({
     let usFuelDisabled = usFuelIncluded;
     let mxFuelDisabled = mxFuelIncluded;
 
+    if (borderCrossingOnly && serviceType !== 'Domestic') {
+      return { usFieldsDisabled: false, mxFieldsDisabled: true, borderCrossingDisabled: false, borderFeeDisabled: false, usFuelDisabled: usFuelIncluded, mxFuelDisabled: true, borderCrossingOnly: true };
+    }
+
     if (serviceType === 'Door to Door' && lane.split_billing_group) {
       const sbIdx = lane.split_billing_index || 1;
       const originCC = normalizeCountryCode(overrideCountry?.origin || lane.origin_country_code);
@@ -271,7 +275,7 @@ export function QuoteLanes({
     }
 
     if (serviceType === 'Loop') {
-      usFieldsDisabled = true;
+      usFieldsDisabled = false;
       mxFieldsDisabled = false;
       borderCrossingDisabled = false;
       borderFeeDisabled = false;
@@ -373,7 +377,7 @@ export function QuoteLanes({
     const totalMXFixedCosts = (mxRate) + mxAccAmount;
     const totalMXPortion = fv.mxFieldsDisabled ? 0 : totalMXFixedCosts + totalMXFuel;
     if (lane.service_type === 'Loop') {
-      return totalMXPortion + borderFee;
+      return lane.border_crossing_only ? totalUSPortion + borderFee : totalUSPortion + totalMXPortion;
     }
     if (lane.service_type === 'Domestic') {
       return totalUSPortion;
@@ -966,6 +970,18 @@ export function QuoteLanes({
       if (!isValidBorder) {
         errs.destination_city = 'Destination City must be a Border Crossing City when Origin City is not a border city';
       }
+    }
+    if (editData.service_type === 'Loop' && editData.border_crossing_only) {
+      if (!editLoopOriginIsBorder && normalizeCountryCode(editData.origin_country_code) !== 'MX') errs.origin_city = 'Origin City must be a city in MX or a Border Crossing City';
+      if (editLoopOriginIsBorder && editData.destination_city) {
+        const { data, error } = await supabase.from('cities').select('country_code').eq('city_full_name', editData.destination_city).in('country_code', ['MX', 'MEX']).limit(1);
+        if (error || !data?.length) errs.destination_city = 'Destination City must be a city in MX';
+      }
+      const rpm = (editData.rate_type || 'RPM') === 'RPM';
+      if (rpm && !editData.us_miles) errs.us_miles = 'This field is required';
+      if (rpm && !editData.us_rate_per_mile) errs.us_rate_per_mile = 'This field is required';
+      if (!rpm && !editData.us_rate) errs.us_rate = 'This field is required';
+      if (!accountFuel.customer_fuel_program && !editData.us_fuel_included_in_line_haul && !editData.us_fuel_rate) errs.us_fuel_rate = 'This field is required';
     }
     const fvEdit = getFieldVisibility(editData);
     if (!fvEdit.borderCrossingDisabled && !editData.border_crossing) errs.border_crossing = 'This field is required';
@@ -1745,7 +1761,7 @@ export function QuoteLanes({
     const isDomesticCircuitLane2 = isLane2 && lane.service_type === 'Domestic' && lane.trip_type === 'Circuit' && lane.is_primary_lane === false;
     const isDoorToDoorRoundTripLane2 = isLane2 && lane.service_type === 'Door to Door' && lane.trip_type === 'Round Trip' && lane.is_primary_lane === false;
     const isDoorToDoorCircuitLane2 = isLane2 && lane.service_type === 'Door to Door' && lane.trip_type === 'Circuit' && lane.is_primary_lane === false;
-    const effectiveFieldVis = (isLoopRoundTripLane2 || isLoopCircuitLane2) ? { ...fieldVis, usFieldsDisabled: true } : fieldVis;
+    const effectiveFieldVis = (isLoopRoundTripLane2 || isLoopCircuitLane2) ? { ...fieldVis, usFieldsDisabled: false } : fieldVis;
 
     if (isEditing || isLane2 || isInSplitBillingGroup) {
       const usDisabledEdit = effectiveFieldVis.usFieldsDisabled;

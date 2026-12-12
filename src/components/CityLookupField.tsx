@@ -80,7 +80,7 @@ export function CityLookupField({
         const q = supabase.from('cities').select('*');
         return countryFilter === 'US_CAN'
           ? q.in('country_code', ['USA', 'US', 'CAN', 'CA'])
-          : q.eq('country_code', countryFilter);
+          : countryFilter === 'MEX' ? q.in('country_code', ['MEX', 'MX']) : q.eq('country_code', countryFilter);
       };
       const borderQuery = () => supabase.from('cities').select('*').eq('is_border_crossing_city', true);
 
@@ -120,7 +120,7 @@ export function CityLookupField({
     const baseQuery = () => {
       const q = supabase.from('cities').select('*');
       if (countryFilter === 'US_CAN') return q.in('country_code', ['USA', 'US', 'CAN', 'CA']);
-      if (countryFilter) return q.eq('country_code', countryFilter);
+      if (countryFilter) return countryFilter === 'MEX' ? q.in('country_code', ['MEX', 'MX']) : q.eq('country_code', countryFilter);
       return q;
     };
 
@@ -170,7 +170,7 @@ export function CityLookupField({
       if (countryFilter === 'US_CAN') {
         qCountry = qCountry.in('country_code', ['USA', 'US', 'CAN', 'CA']);
       } else {
-        qCountry = qCountry.eq('country_code', countryFilter);
+        qCountry = countryFilter === 'MEX' ? qCountry.in('country_code', ['MEX', 'MX']) : qCountry.eq('country_code', countryFilter);
       }
       qCountry = qCountry.or(`city_full_name.ilike.%${term}%,city_name.ilike.%${term}%,city_code.ilike.%${term}%,market_name.ilike.%${term}%,state_code.ilike.%${term}%,country_code.ilike.%${term}%${abbreviationOrClause(term)}`);
 
@@ -196,7 +196,7 @@ export function CityLookupField({
     if (countryFilter === 'US_CAN') {
       query = query.in('country_code', ['USA', 'US', 'CAN', 'CA']);
     } else if (countryFilter) {
-      query = query.eq('country_code', countryFilter);
+      query = countryFilter === 'MEX' ? query.in('country_code', ['MEX', 'MX']) : query.eq('country_code', countryFilter);
     }
 
     const { data, error } = await query

@@ -37,7 +37,7 @@ export interface PricingContext { quote: Quote | undefined; account: AccountFuel
 export function laneSections(l: Partial<QuoteLane>): { us: boolean; mx: boolean } {
   const st = l.service_type || '';
   if (st === 'Domestic') return { us: true, mx: false };
-  if (st === 'Loop') return { us: false, mx: true };
+  if (st === 'Loop') return { us: true, mx: !l.border_crossing_only };
   if (l.border_crossing_only) return { us: true, mx: false };
   return { us: true, mx: true };
 }

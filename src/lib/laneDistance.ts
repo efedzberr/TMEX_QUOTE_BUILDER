@@ -111,9 +111,12 @@ export async function computeLaneMiles(l: Partial<RouteLike>, opts: { force?: bo
   };
 
   if (st === 'Loop') {
-    const mxCity = isMX(origin) ? origin : isMX(destination) ? destination : null;
+    const mxCity = isMX(origin) && !origin?.is_border_crossing_city ? origin : isMX(destination) ? destination : null;
     const m = await legFor(mxCity);
-    if (m != null) result.mx_miles = m; else result.notes.push('MX distance could not be calculated; enter the miles manually.');
+    if (m != null) {
+      if (l.border_crossing_only) result.us_miles = m;
+      else result.mx_miles = m;
+    } else result.notes.push('Distance could not be calculated; enter the miles manually.');
     return result;
   }
 

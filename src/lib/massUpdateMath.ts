@@ -87,6 +87,10 @@ export function laneSectionState(lane: Partial<QuoteLane>): SectionState {
   const service = (lane.service_type || '').trim().toLowerCase();
   const borderCrossingOnly = !!lane.border_crossing_only;
 
+  if (borderCrossingOnly && service !== 'domestic') {
+    return { us: true, mx: false, borderFee: true, borderFeeEditable: true, generalAccessorials: false };
+  }
+
   // Door to Door - Split Billing: each leg bills one side, decided by the countries of the leg
   if (service === 'door to door' && lane.split_billing_group) {
     const index = lane.split_billing_index || 1;
@@ -123,7 +127,7 @@ export function laneSectionState(lane: Partial<QuoteLane>): SectionState {
   }
 
   if (service === 'loop' || service === 'loop service') {
-    return { us: false, mx: !borderCrossingOnly, borderFee: true, borderFeeEditable: true, generalAccessorials: false };
+    return { us: true, mx: !borderCrossingOnly, borderFee: borderCrossingOnly, borderFeeEditable: true, generalAccessorials: false };
   }
   if (service === 'domestic') {
     return { us: true, mx: false, borderFee: false, borderFeeEditable: false, generalAccessorials: false };

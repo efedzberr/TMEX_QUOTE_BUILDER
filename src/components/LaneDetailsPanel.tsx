@@ -547,6 +547,10 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
       borderFeeDisabled: false,
     };
 
+    if (formData.border_crossing_only && serviceType !== 'Domestic') {
+      return { usFieldsDisabled: false, mxFieldsDisabled: true, borderCrossingDisabled: false, borderFeeDisabled: false };
+    }
+
     if (isD2DSplitBilling) {
       const sbIdx = lane.split_billing_index || 1;
       const oCC = originCountryCode;
@@ -625,8 +629,8 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
 
     if (serviceType === 'Loop') {
       return {
-        usFieldsDisabled: true,
-        mxFieldsDisabled: false,
+        usFieldsDisabled: false,
+        mxFieldsDisabled: !!formData.border_crossing_only,
         borderCrossingDisabled: false,
         borderFeeDisabled: false,
       };
@@ -645,7 +649,7 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
 
   const getFieldClassName = (isDisabled: boolean, hasError: boolean) => {
     if (isDisabled) {
-      return 'px-3 py-2 border rounded bg-gray-200 text-gray-500 border-0 cursor-not-allowed text-sm';
+      return 'px-3 py-2 border rounded bg-gray-100 text-gray-500 border-0 cursor-not-allowed text-sm';
     }
     if (hasError) {
       return 'px-3 py-2 border-2 border-red-500 rounded text-sm';
@@ -771,11 +775,13 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
 
 
   const validateSectionFields = () => {
+    const usRequired = !!formData.border_crossing_only;
+    const rpm = (formData.us_rate_type || formData.rate_type) === 'RPM';
     return {
-      us_rate: '',
-      us_miles: '',
-      us_rate_per_mile: '',
-      us_fuel_rate: '',
+      us_rate: usRequired && !rpm && !(formData.us_rate > 0) ? 'This field is required' : '',
+      us_miles: usRequired && rpm && !(formData.us_miles > 0) ? 'This field is required' : '',
+      us_rate_per_mile: usRequired && rpm && !(formData.us_rate_per_mile > 0) ? 'This field is required' : '',
+      us_fuel_rate: usRequired && !accountFuelData.customer_fuel_program && !formData.us_fuel_included_in_line_haul && !(formData.us_fuel_rate > 0) ? 'This field is required' : '',
       mx_rate: '',
       mx_miles: '',
       mx_rate_per_mile: '',
@@ -834,6 +840,9 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
       originCityError = !formData.origin_city ? 'This field is required' : '';
     } else {
       originCityError = !formData.origin_city ? 'This field is required' : '';
+      if (isLoop && formData.origin_city && loopOriginIsBorderModal === false && normalizeCountryCode(originCountryCode) !== 'MX') {
+        originCityError = 'Origin City must be a city in MX or a Border Crossing City';
+      }
       if (isDomestic && formData.origin_city && originCountryCode && originCountryCode !== 'US' && originCountryCode !== 'CA') {
         originCityError = 'Origin City must be a US or Canadian city for Domestic service';
       }
@@ -848,6 +857,15 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
     } else if (isSecondaryRoundTripLane) {
     } else {
       borderCrossingError = borderCrossingValidation;
+    }
+
+    if (isLoop && formData.border_crossing_only) {
+      if (!formData.origin_city) originCityError = 'This field is required';
+      if (!formData.destination_city) destinationCityError = 'This field is required';
+      borderCrossingError = borderCrossingValidation;
+    }
+    if (isLoop && loopOriginIsBorderModal === true && formData.destination_city && normalizeCountryCode(destinationCountryCode) !== 'MX') {
+      destinationCityError = 'Destination City must be a city in MX';
     }
 
     const sectionErrors = validateSectionFields();
@@ -911,7 +929,7 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
       saveData.us_fuel_rate = 0;
       saveData.us_rate_per_mile = 0;
     }
-    if (fieldVis.mxFieldsDisabled) {
+    if (fieldVis.mxFieldsDisabled && !data.border_crossing_only) {
       saveData.mx_rate = 0;
       saveData.mx_miles = 0;
       saveData.mx_fuel_rate = 0;
@@ -963,8 +981,8 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
       accessorials_list: accessorials,
       us_accessorials_list: fieldVis.usFieldsDisabled ? [] : usAcc,
       us_accessorials_amount: usAccTotal,
-      mx_accessorials_list: fieldVis.mxFieldsDisabled ? [] : mxAcc,
-      mx_accessorials_amount: mxAccTotal,
+      mx_accessorials_list: data.border_crossing_only ? mxAcc : fieldVis.mxFieldsDisabled ? [] : mxAcc,
+      mx_accessorials_amount: data.border_crossing_only ? calcSectionAccessorialsTotal(mxAcc) : mxAccTotal,
       us_fuel_difference: usFuelDiffCalc,
       mx_fuel_difference: mxFuelDiffCalc,
       ...(stopsBef !== undefined ? { stops_before: stopsBef } : {}),
@@ -1368,7 +1386,7 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
               const totalMXVariableCosts = effectiveMxDisabled ? 0 : ((mxFuelIncluded && !fp) ? 0 : totalMXFuelCalc);
               const totalMXPortion = effectiveMxDisabled ? 0 : totalMXFixedCosts + totalMXVariableCosts;
               let laneTotal = totalUSPortion + totalMXPortion + borderFee;
-              if (isLoop) laneTotal = totalMXPortion + borderFee;
+              if (isLoop) laneTotal = formData.border_crossing_only ? totalUSPortion + borderFee : totalUSPortion + totalMXPortion;
               else if (isDomestic) laneTotal = totalUSPortion;
               else if (isDoorToDoor && isRoundTrip && lane.is_primary_lane === false && !isD2DSplitBilling) {
                 laneTotal = formData.border_crossing_only ? totalUSPortion + borderFee : totalMXPortion + borderFee;
@@ -1478,7 +1496,7 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
                 </div>
                 <div>
                   <label className="block text-sm text-gray-700 mb-1">Border Crossing Only</label>
-                  {(isLoop || isDomestic) ? (
+                  {isDomestic ? (
                     <div className="w-full px-3 py-2 text-sm rounded" style={{ backgroundColor: '#F3F4F6', color: '#6B7280' }}>No</div>
                   ) : (
                     <select
@@ -1921,7 +1939,7 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
                       {isLoop && loopOriginIsBorderModal === true ? (
                         <CityLookupField
                           value={formData.destination_city}
-                          onChange={(value) => handleChange('destination_city', value)}
+                          onChange={(value, countryCode) => { handleChange('destination_city', value); setDestinationCountryCode(countryCode); }}
                           placeholder="Search MX cities..."
                           countryFilter="MEX"
                         />
@@ -2140,7 +2158,7 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
                       const totalMXVariableCosts = effectiveMxDisabled ? 0 : ((mxFuelIncluded && !fp) ? 0 : totalMXFuelCalc);
                       const totalMXPortion = effectiveMxDisabled ? 0 : totalMXFixedCosts + totalMXVariableCosts;
                       if (isLoop) {
-                        return formatCurrencyOrDash(totalMXPortion + borderFee, currencyCode);
+                        return formatCurrencyOrDash(formData.border_crossing_only ? totalUSPortion + borderFee : totalUSPortion + totalMXPortion, currencyCode);
                       }
                       if (isDomestic) {
                         return formatCurrencyOrDash(totalUSPortion, currencyCode);
