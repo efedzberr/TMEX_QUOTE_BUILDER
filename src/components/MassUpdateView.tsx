@@ -5,6 +5,7 @@ import { OWNERS, formatCurrencyOrDash, buildQuoteName, CurrencyCode } from '../l
 import { usePicklist } from '../lib/picklists';
 import { generateReviewToken } from '../lib/customerPortalHelpers';
 import { LaneBadge } from './LaneBadge';
+import { CityAutocompleteInput } from './CityAutocompleteInput';
 import { allocateQuoteIdentifiers } from '../lib/quoteNumbering';
 
 interface MassUpdateViewProps {
@@ -296,9 +297,9 @@ function FilterStep({ filters, setFilters, markets, lanes, selectedIds, loading,
         <div>
           <div className="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">Lane Filters</div>
           <div className="space-y-2">
-            <FilterInput label="Origin City" value={filters.originCity} onChange={v => upd('originCity', v)} placeholder="e.g. Laredo" />
-            <FilterInput label="Destination City" value={filters.destinationCity} onChange={v => upd('destinationCity', v)} placeholder="e.g. Guadalajara" />
-            <FilterInput label="Border Crossing" value={filters.borderCrossingCity} onChange={v => upd('borderCrossingCity', v)} placeholder="e.g. Laredo" />
+            <CityFilter label="Origin City" value={filters.originCity} onChange={v => upd('originCity', v)} placeholder="e.g. Laredo" />
+            <CityFilter label="Destination City" value={filters.destinationCity} onChange={v => upd('destinationCity', v)} placeholder="e.g. Guadalajara" />
+            <CityFilter label="Border Crossing" value={filters.borderCrossingCity} onChange={v => upd('borderCrossingCity', v)} placeholder="e.g. Laredo" borderCrossingOnly />
             <FilterSelect label="Market" value={filters.market} onChange={v => upd('market', v)} options={[{ value: '', label: 'All Markets' }, ...markets.map(m => ({ value: m, label: m }))]} />
             <FilterSelect label="Service Type" value={filters.serviceType} onChange={v => upd('serviceType', v)} options={[{ value: '', label: 'All' }, { value: 'Loop', label: 'Loop' }, { value: 'Door to Door', label: 'Door to Door' }, { value: 'Domestic', label: 'Domestic' }]} />
             <FilterSelect label="Trip Type" value={filters.tripType} onChange={v => upd('tripType', v)} options={[{ value: '', label: 'All' }, { value: 'One Way', label: 'One Way' }, { value: 'Round Trip', label: 'Round Trip' }, { value: 'Circuit', label: 'Circuit' }]} />
@@ -431,6 +432,15 @@ function FilterInput({ label, value, onChange, placeholder }: { label: string; v
     <div>
       <label className="block text-[11px] font-medium text-gray-600 mb-0.5">{label}</label>
       <input type="text" value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder} className="w-full px-2.5 py-1.5 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500" />
+    </div>
+  );
+}
+
+function CityFilter({ label, value, onChange, placeholder, borderCrossingOnly }: { label: string; value: string; onChange: (v: string) => void; placeholder?: string; borderCrossingOnly?: boolean }) {
+  return (
+    <div>
+      <label className="block text-[11px] font-medium text-gray-600 mb-0.5">{label}</label>
+      <CityAutocompleteInput value={value} onChange={onChange} placeholder={placeholder} borderCrossingOnly={borderCrossingOnly} className="w-full px-2.5 py-1.5 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500" />
     </div>
   );
 }
