@@ -1636,7 +1636,7 @@ function App() {
     return (
       <div className="flex min-h-screen">
         <Sidebar current={viewMode} onNavigate={handleNavigate} isAdmin={appIsAdmin} />
-        <div className="flex-1 min-w-0"><TopBar /><MassUpdateView onViewLog={() => setViewMode('mass-update-log')} /></div>
+        <div className="flex-1 min-w-0"><TopBar /><MassUpdateView onViewLog={() => setViewMode('mass-update-log')} onOpenQuote={handleSelectQuote} /></div>
       </div>
     );
   }

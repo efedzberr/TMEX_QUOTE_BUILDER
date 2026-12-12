@@ -1,4 +1,4 @@
-import { useState, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback, Fragment } from 'react';
 import { ArrowLeft, ArrowRight, Zap, Check, Search, X, AlertTriangle, CheckCircle, XCircle, Loader2, Mail, ChevronDown, ChevronUp, History } from 'lucide-react';
 import { supabase, Quote, QuoteLane } from '../lib/supabase';
 import { OWNERS, formatCurrencyOrDash, buildQuoteName, CurrencyCode } from '../lib/constants';
@@ -7,9 +7,14 @@ import { generateReviewToken } from '../lib/customerPortalHelpers';
 import { LaneBadge } from './LaneBadge';
 import { CityAutocompleteInput } from './CityAutocompleteInput';
 import { allocateQuoteIdentifiers } from '../lib/quoteNumbering';
+import {
+  applyMassUpdate, computeLaneTotals, describeChange, NO_PROGRAM,
+  type FuelProgram, type LaneMathContext, type MassUpdateChange, type MassUpdateFieldKey, type MassUpdateLaneResult,
+} from '../lib/massUpdateMath';
 
 interface MassUpdateViewProps {
   onViewLog: () => void;
+  onOpenQuote?: (quoteId: string) => void;
 }
 
 type MassUpdateStep = 'filter' | 'configure' | 'preview' | 'processing';
@@ -45,7 +50,7 @@ const EMPTY_FILTERS: FilterState = {
 };
 
 interface FieldConfig {
-  fieldKey: string;
+  fieldKey: MassUpdateFieldKey;
   fieldLabel: string;
   section: string;
   included: boolean;
@@ -58,13 +63,22 @@ const UPDATABLE_FIELDS: Omit<FieldConfig, 'included' | 'operation' | 'valueType'
   { fieldKey: 'us_rate', fieldLabel: 'US Line Haul', section: 'US' },
   { fieldKey: 'us_rate_per_mile', fieldLabel: 'US Rate Per Mile', section: 'US' },
   { fieldKey: 'us_fuel_rate', fieldLabel: 'US Fuel Rate Per Mile', section: 'US' },
-  { fieldKey: 'us_accessorials_amount', fieldLabel: 'US Accessorials', section: 'US' },
   { fieldKey: 'mx_rate', fieldLabel: 'MX Line Haul', section: 'MX' },
   { fieldKey: 'mx_rate_per_mile', fieldLabel: 'MX Rate Per Mile', section: 'MX' },
   { fieldKey: 'mx_fuel_rate', fieldLabel: 'MX Fuel Rate Per Mile', section: 'MX' },
-  { fieldKey: 'mx_accessorials_amount', fieldLabel: 'MX Accessorials', section: 'MX' },
   { fieldKey: 'border_crossing_fee', fieldLabel: 'Border Crossing Fee', section: 'General' },
 ];
+
+/** Line Haul and Rate Per Mile of a section move together: updating one recalculates the other, so only one can be selected */
+const LINKED_FIELD: Partial<Record<MassUpdateFieldKey, MassUpdateFieldKey>> = {
+  us_rate: 'us_rate_per_mile',
+  us_rate_per_mile: 'us_rate',
+  mx_rate: 'mx_rate_per_mile',
+  mx_rate_per_mile: 'mx_rate',
+};
+
+/** Fields expressed per mile: shown with up to 4 decimals */
+const PER_MILE_FIELDS = new Set<string>(['us_rate_per_mile', 'mx_rate_per_mile', 'us_fuel_rate', 'mx_fuel_rate']);
 
 type LaneWithQuote = QuoteLane & { quotes: Partial<Quote> };
 
@@ -75,6 +89,23 @@ interface AccountGroup {
   originalQuoteId: string;
 }
 
+/** Fuel program of each Partner Account that has one, keyed by account name */
+type ProgramMap = Record<string, FuelProgram>;
+
+interface LanePlan {
+  lane: LaneWithQuote;
+  currentTotal: number;
+  result: MassUpdateLaneResult;
+}
+
+/** What Mass Update will do with one account: every lane recalculated, and why it needs a manual review (if it does) */
+interface GroupPlan {
+  group: AccountGroup;
+  lanes: LanePlan[];
+  needsReview: boolean;
+  reviewNotes: string[];
+}
+
 interface MassUpdateResult {
   account: string;
   quoteId: string | null;
@@ -82,7 +113,8 @@ interface MassUpdateResult {
   lanesCount: number;
   email: string;
   emailSent: boolean;
-  status: 'success' | 'flagged' | 'error';
+  status: 'success' | 'flagged' | 'review' | 'error';
+  reviewNotes?: string[];
   error?: string;
 }
 
@@ -94,18 +126,58 @@ function calculateNewValue(currentValue: number, operation: 'increase' | 'discou
   return operation === 'increase' ? currentValue + value : currentValue - value;
 }
 
-function calculateLaneTotal(lane: Partial<QuoteLane>): number {
-  const usRate = lane.us_rate || 0;
-  const mxRate = lane.mx_rate || 0;
-  const bcf = lane.border_crossing_fee || 0;
-  const accessorials = (lane.accessorials_amount || 0) + (lane.us_accessorials_amount || 0) + (lane.mx_accessorials_amount || 0);
-  const usFuel = lane.us_fuel_included_in_line_haul ? 0 : (lane.us_miles || 0) * (lane.us_fuel_rate || 0);
-  const mxFuel = lane.mx_fuel_included_in_line_haul ? 0 : (lane.mx_miles || 0) * (lane.mx_fuel_rate || 0);
-  if (lane.service_type === 'Loop') return mxRate + mxFuel + bcf + accessorials;
-  if (lane.service_type === 'Domestic') return usRate + usFuel + accessorials;
-  if (lane.border_crossing_only) return usRate + usFuel + bcf;
-  return usRate + mxRate + usFuel + mxFuel + bcf + accessorials;
+function toChanges(fieldConfigs: FieldConfig[]): MassUpdateChange[] {
+  return fieldConfigs
+    .filter(f => f.included && f.value > 0)
+    .map(f => ({ fieldKey: f.fieldKey, fieldLabel: f.fieldLabel, operation: f.operation, valueType: f.valueType, value: f.value }));
 }
+
+function laneContext(lane: LaneWithQuote, programs: ProgramMap): LaneMathContext {
+  return {
+    account: programs[lane.quotes?.partner_account || ''] || NO_PROGRAM,
+    todayFuel: Number(lane.quotes?.today_fuel_rate) || 0,
+  };
+}
+
+function buildGroupPlans(groups: AccountGroup[], changes: MassUpdateChange[], programs: ProgramMap): GroupPlan[] {
+  return groups.map(group => {
+    const account = programs[group.partnerAccount] || NO_PROGRAM;
+    // The new quote takes Today's Fuel from the original quote of its first lane (see createMassUpdateQuote)
+    const newQuoteFuel = Number(group.lanes[0]?.quotes?.today_fuel_rate) || 0;
+    const lanes: LanePlan[] = group.lanes.map(lane => ({
+      lane,
+      currentTotal: computeLaneTotals(lane, laneContext(lane, programs)).laneTotal,
+      result: applyMassUpdate(lane, changes, { account, todayFuel: newQuoteFuel }),
+    }));
+
+    const reviewNotes: string[] = [];
+    lanes.forEach((plan, index) => {
+      for (const outcome of plan.result.outcomes) {
+        if (outcome.applied || !outcome.review) continue;
+        const change = changes.find(c => c.fieldKey === outcome.fieldKey);
+        reviewNotes.push(`Lane ${index + 1} (${plan.lane.origin_city} -> ${plan.lane.destination_city}): ${outcome.fieldLabel}${change ? ` ${describeChange(change)}` : ''} not applied. ${outcome.reason || ''}`.trim());
+      }
+    });
+    if (account.customer_fuel_program) {
+      const fuels = new Set(group.lanes.map(l => Number(l.quotes?.today_fuel_rate) || 0));
+      if (fuels.size > 1) reviewNotes.push("Lanes come from quotes with different Today's Fuel rates: verify the fuel difference of each lane.");
+    }
+
+    return { group, lanes, needsReview: reviewNotes.length > 0, reviewNotes };
+  });
+}
+
+const money = (value: number) => `${value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+/** Per-mile amounts: at least 2 decimals, up to 4 */
+const perMile = (value: number) => `${value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
+
+function signed(diff: number, format: (v: number) => string): string {
+  if (diff === 0) return format(0);
+  return `${diff > 0 ? '+' : '-'}${format(Math.abs(diff))}`;
+}
+
+const changeColor = (diff: number) => (diff > 0 ? 'text-emerald-600' : diff < 0 ? 'text-red-600' : 'text-gray-400');
 
 const STEPS: { key: MassUpdateStep; label: string }[] = [
   { key: 'filter', label: 'Filter Lanes' },
@@ -114,7 +186,7 @@ const STEPS: { key: MassUpdateStep; label: string }[] = [
   { key: 'processing', label: 'Processing' },
 ];
 
-export function MassUpdateView({ onViewLog }: MassUpdateViewProps) {
+export function MassUpdateView({ onViewLog, onOpenQuote }: MassUpdateViewProps) {
   const [step, setStep] = useState<MassUpdateStep>('filter');
   const [filters, setFilters] = useState<FilterState>(EMPTY_FILTERS);
   const [lanes, setLanes] = useState<LaneWithQuote[]>([]);
@@ -122,6 +194,7 @@ export function MassUpdateView({ onViewLog }: MassUpdateViewProps) {
   const [loading, setLoading] = useState(false);
   const [searched, setSearched] = useState(false);
   const [markets, setMarkets] = useState<string[]>([]);
+  const [accountPrograms, setAccountPrograms] = useState<ProgramMap>({});
   const [fieldConfigs, setFieldConfigs] = useState<FieldConfig[]>(
     UPDATABLE_FIELDS.map(f => ({ ...f, included: false, operation: 'increase' as const, valueType: 'percentage' as const, value: 0 }))
   );
@@ -132,6 +205,7 @@ export function MassUpdateView({ onViewLog }: MassUpdateViewProps) {
 
   const selectedLanes = useMemo(() => lanes.filter(l => selectedIds.has(l.id)), [lanes, selectedIds]);
   const accountGroups = useMemo(() => buildAccountGroups(selectedLanes, accountEmails), [selectedLanes, accountEmails]);
+  const groupPlans = useMemo(() => buildGroupPlans(accountGroups, toChanges(fieldConfigs), accountPrograms), [accountGroups, fieldConfigs, accountPrograms]);
 
   const stepIndex = STEPS.findIndex(s => s.key === step);
 
@@ -146,8 +220,9 @@ export function MassUpdateView({ onViewLog }: MassUpdateViewProps) {
     setLoading(true);
     setSearched(true);
     try {
-      const data = await fetchFilteredLanes(filters);
+      const [data, programs] = await Promise.all([fetchFilteredLanes(filters), fetchFuelPrograms()]);
       setLanes(data);
+      setAccountPrograms(programs);
       setSelectedIds(new Set());
     } catch {
       setLanes([]);
@@ -190,7 +265,7 @@ export function MassUpdateView({ onViewLog }: MassUpdateViewProps) {
     setProcessingDone(false);
     setResults([]);
     const runBy = OWNERS[0];
-    const finalResults = await runMassUpdate(accountGroups, fieldConfigs, runBy, filters, setCurrentProcessing, setResults);
+    const finalResults = await runMassUpdate(groupPlans, fieldConfigs, runBy, filters, setCurrentProcessing, setResults);
     setResults(finalResults);
     setProcessingDone(true);
   };
@@ -216,6 +291,7 @@ export function MassUpdateView({ onViewLog }: MassUpdateViewProps) {
           <FilterStep
             filters={filters} setFilters={setFilters} markets={markets}
             lanes={lanes} selectedIds={selectedIds} loading={loading} searched={searched}
+            accountPrograms={accountPrograms}
             onApply={handleApplyFilters} onClear={handleClearFilters}
             onToggle={toggleSelect} onSelectAll={selectAll} onDeselectAll={deselectAll}
             onNext={goToConfig}
@@ -231,7 +307,7 @@ export function MassUpdateView({ onViewLog }: MassUpdateViewProps) {
         )}
         {step === 'preview' && (
           <PreviewStep
-            accountGroups={accountGroups} fieldConfigs={fieldConfigs}
+            groupPlans={groupPlans}
             accountEmails={accountEmails} setAccountEmails={setAccountEmails}
             onBack={() => setStep('configure')} onRun={goToProcessing}
           />
@@ -240,7 +316,7 @@ export function MassUpdateView({ onViewLog }: MassUpdateViewProps) {
           <ProcessingStep
             accountGroups={accountGroups} results={results}
             currentProcessing={currentProcessing} done={processingDone}
-            onBack={() => {}} onViewLog={onViewLog}
+            onBack={() => {}} onViewLog={onViewLog} onOpenQuote={onOpenQuote}
             onRunAnother={() => { setStep('filter'); setLanes([]); setSelectedIds(new Set()); setSearched(false); setResults([]); setProcessingDone(false); }}
           />
         )}
@@ -277,11 +353,12 @@ function StepIndicator({ steps, currentIndex }: { steps: typeof STEPS; currentIn
   );
 }
 
-/* ====================== STEP 1 — FILTER ====================== */
+/* ====================== STEP 1 - FILTER ====================== */
 
-function FilterStep({ filters, setFilters, markets, lanes, selectedIds, loading, searched, onApply, onClear, onToggle, onSelectAll, onDeselectAll, onNext }: {
+function FilterStep({ filters, setFilters, markets, lanes, selectedIds, loading, searched, accountPrograms, onApply, onClear, onToggle, onSelectAll, onDeselectAll, onNext }: {
   filters: FilterState; setFilters: (f: FilterState) => void; markets: string[];
   lanes: LaneWithQuote[]; selectedIds: Set<string>; loading: boolean; searched: boolean;
+  accountPrograms: ProgramMap;
   onApply: () => void; onClear: () => void; onToggle: (id: string) => void;
   onSelectAll: () => void; onDeselectAll: () => void; onNext: () => void;
 }) {
@@ -388,7 +465,7 @@ function FilterStep({ filters, setFilters, markets, lanes, selectedIds, loading,
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {lanes.map((lane, i) => {
-                    const total = calculateLaneTotal(lane);
+                    const total = computeLaneTotals(lane, laneContext(lane, accountPrograms)).laneTotal;
                     const selected = selectedIds.has(lane.id);
                     return (
                       <tr key={lane.id} className={`hover:bg-gray-50 ${selected ? 'bg-blue-50/40' : ''}`}>
@@ -401,7 +478,7 @@ function FilterStep({ filters, setFilters, markets, lanes, selectedIds, loading,
                         <td className="px-3 py-2 text-gray-600">{lane.service_type || '\u2014'}</td>
                         <td className="px-3 py-2 text-gray-600">{lane.trip_type || '\u2014'}</td>
                         <td className="px-3 py-2 text-gray-900 font-medium max-w-[130px] truncate">{lane.quotes?.partner_account || '\u2014'}</td>
-                        <td className="px-3 py-2 text-[11px] text-gray-500">{(lane.quotes as Record<string, unknown>)?.stage as string || '\u2014'}</td>
+                        <td className="px-3 py-2 text-[11px] text-gray-500">{lane.quotes?.stage || '\u2014'}</td>
                         <td className="px-3 py-2 text-blue-600 text-[11px]">{lane.quotes?.quote_number || lane.quotes?.generated_quote_name || '\u2014'}</td>
                         <td className="px-3 py-2 text-right text-gray-800">{formatCurrencyOrDash(lane.us_rate, curr)}</td>
                         <td className="px-3 py-2 text-right text-gray-800">{formatCurrencyOrDash(lane.mx_rate, curr)}</td>
@@ -468,7 +545,7 @@ function DateRange({ label, from, to, onFromChange, onToChange }: { label: strin
   );
 }
 
-/* ====================== STEP 2 — CONFIGURE ====================== */
+/* ====================== STEP 2 - CONFIGURE ====================== */
 
 function ConfigureStep({ selectedLanes, fieldConfigs, setFieldConfigs, onBack, onNext, hasIncludedFields }: {
   selectedLanes: LaneWithQuote[]; fieldConfigs: FieldConfig[];
@@ -481,8 +558,20 @@ function ConfigureStep({ selectedLanes, fieldConfigs, setFieldConfigs, onBack, o
     setFieldConfigs(fieldConfigs.map((f, i) => i === index ? { ...f, ...updates } : f));
   };
 
+  // Including Line Haul releases Rate Per Mile of the same section, and the other way around
+  const toggleIncluded = (index: number) => {
+    const target = fieldConfigs[index];
+    const including = !target.included;
+    const linked = LINKED_FIELD[target.fieldKey];
+    setFieldConfigs(fieldConfigs.map((f, i) => {
+      if (i === index) return { ...f, included: including };
+      if (including && linked && f.fieldKey === linked) return { ...f, included: false };
+      return f;
+    }));
+  };
+
   const avgForField = (fieldKey: string): number => {
-    const vals = selectedLanes.map(l => Number((l as Record<string, unknown>)[fieldKey]) || 0).filter(v => v > 0);
+    const vals = selectedLanes.map(l => Number((l as unknown as Record<string, unknown>)[fieldKey]) || 0).filter(v => v > 0);
     return vals.length > 0 ? vals.reduce((s, v) => s + v, 0) / vals.length : 0;
   };
 
@@ -492,6 +581,10 @@ function ConfigureStep({ selectedLanes, fieldConfigs, setFieldConfigs, onBack, o
     <div className="max-w-4xl mx-auto space-y-4">
       <div className="bg-blue-50 border border-blue-200 rounded-lg px-4 py-3 text-sm text-blue-800">
         Updating <strong>{selectedLanes.length}</strong> lanes across <strong>{uniqueAccounts.size}</strong> Parent Account{uniqueAccounts.size !== 1 ? 's' : ''}
+      </div>
+
+      <div className="bg-white border border-gray-200 rounded-lg px-4 py-3 text-xs text-gray-600">
+        Line Haul and Rate Per Mile move together: updating one recalculates the other with the lane miles, so only one of them can be selected per section. Fuel and the lane total are recalculated in the preview.
       </div>
 
       <div className="bg-white border border-gray-200 rounded-lg overflow-hidden">
@@ -512,6 +605,7 @@ function ConfigureStep({ selectedLanes, fieldConfigs, setFieldConfigs, onBack, o
               lastSection = fc.section;
               const avg = avgForField(fc.fieldKey);
               const newVal = fc.included && fc.value > 0 ? calculateNewValue(avg, fc.operation, fc.valueType, fc.value) : avg;
+              const format = PER_MILE_FIELDS.has(fc.fieldKey) ? perMile : money;
 
               return (
                 <Fragment key={fc.fieldKey}>
@@ -520,7 +614,7 @@ function ConfigureStep({ selectedLanes, fieldConfigs, setFieldConfigs, onBack, o
                   )}
                   <tr className={`border-b border-gray-100 ${!fc.included ? 'opacity-50' : ''}`}>
                     <td className="px-4 py-2 text-center">
-                      <input type="checkbox" checked={fc.included} onChange={() => updateField(i, { included: !fc.included })} className="rounded" />
+                      <input type="checkbox" checked={fc.included} onChange={() => toggleIncluded(i)} className="rounded" />
                     </td>
                     <td className="px-4 py-2 font-medium text-gray-800">{fc.fieldLabel}</td>
                     <td className="px-4 py-2">
@@ -542,7 +636,7 @@ function ConfigureStep({ selectedLanes, fieldConfigs, setFieldConfigs, onBack, o
                     </td>
                     <td className="px-4 py-2 text-right text-xs text-gray-500">
                       {avg > 0 ? (
-                        <span>Avg: ${avg.toFixed(2)} {'\u2192'} <span className={fc.included && fc.value > 0 ? 'font-semibold text-gray-900' : ''}>${newVal.toFixed(2)}</span></span>
+                        <span>Avg: {format(avg)} {'\u2192'} <span className={fc.included && fc.value > 0 ? 'font-semibold text-gray-900' : ''}>{format(newVal)}</span></span>
                       ) : '\u2014'}
                     </td>
                   </tr>
@@ -565,19 +659,17 @@ function ConfigureStep({ selectedLanes, fieldConfigs, setFieldConfigs, onBack, o
   );
 }
 
-import { Fragment } from 'react';
+/* ====================== STEP 3 - PREVIEW ====================== */
 
-/* ====================== STEP 3 — PREVIEW ====================== */
-
-function PreviewStep({ accountGroups, fieldConfigs, accountEmails, setAccountEmails, onBack, onRun }: {
-  accountGroups: AccountGroup[]; fieldConfigs: FieldConfig[];
+function PreviewStep({ groupPlans, accountEmails, setAccountEmails, onBack, onRun }: {
+  groupPlans: GroupPlan[];
   accountEmails: Record<string, string>; setAccountEmails: (e: Record<string, string>) => void;
   onBack: () => void; onRun: () => void;
 }) {
-  const included = fieldConfigs.filter(f => f.included && f.value > 0);
-  const totalLanes = accountGroups.reduce((s, g) => s + g.lanes.length, 0);
-  const emailsReady = accountGroups.filter(g => g.email).length;
-  const flagged = accountGroups.length - emailsReady;
+  const totalLanes = groupPlans.reduce((s, p) => s + p.lanes.length, 0);
+  const pendingReview = groupPlans.filter(p => p.needsReview).length;
+  const emailsReady = groupPlans.filter(p => !p.needsReview && p.group.email).length;
+  const noEmail = groupPlans.filter(p => !p.needsReview && !p.group.email).length;
 
   const updateEmail = (account: string, email: string) => {
     setAccountEmails({ ...accountEmails, [account]: email });
@@ -591,16 +683,23 @@ function PreviewStep({ accountGroups, fieldConfigs, accountEmails, setAccountEma
 
   return (
     <div className="max-w-5xl mx-auto space-y-4">
-      <div className="grid grid-cols-4 gap-3">
+      <div className="grid grid-cols-5 gap-3">
         <SummaryTile icon={<Zap className="w-4 h-4" />} label="Lanes Selected" value={totalLanes} color="blue" />
-        <SummaryTile icon={<CheckCircle className="w-4 h-4" />} label="New Quotes" value={accountGroups.length} color="green" />
+        <SummaryTile icon={<CheckCircle className="w-4 h-4" />} label="New Quotes" value={groupPlans.length} color="green" />
         <SummaryTile icon={<Mail className="w-4 h-4" />} label="Emails Ready" value={emailsReady} color="green" />
-        <SummaryTile icon={<AlertTriangle className="w-4 h-4" />} label="Flagged" value={flagged} color="amber" />
+        <SummaryTile icon={<AlertTriangle className="w-4 h-4" />} label="Pending Review" value={pendingReview} color="amber" />
+        <SummaryTile icon={<AlertTriangle className="w-4 h-4" />} label="No Email" value={noEmail} color="amber" />
       </div>
 
+      {pendingReview > 0 && (
+        <div className="bg-amber-50 border border-amber-200 rounded-lg px-4 py-3 text-sm text-amber-800">
+          <strong>{pendingReview}</strong> quote{pendingReview !== 1 ? 's' : ''} will be created but <strong>not sent to the customer</strong>: at least one selected change could not be applied to {pendingReview !== 1 ? 'their' : 'its'} lanes. {pendingReview !== 1 ? 'They stay' : 'It stays'} In Progress so the lanes can be reviewed and the quote sent manually. To send everything automatically, go back and leave out the lanes marked below.
+        </div>
+      )}
+
       <div className="space-y-3">
-        {accountGroups.map(group => (
-          <AccountPreviewCard key={group.partnerAccount} group={group} included={included} accountEmails={accountEmails} onEmailChange={updateEmail} onSaveEmail={saveEmail} />
+        {groupPlans.map(plan => (
+          <AccountPreviewCard key={plan.group.partnerAccount} plan={plan} accountEmails={accountEmails} onEmailChange={updateEmail} onSaveEmail={saveEmail} />
         ))}
       </div>
 
@@ -630,23 +729,31 @@ function SummaryTile({ icon, label, value, color }: { icon: React.ReactNode; lab
   );
 }
 
-function AccountPreviewCard({ group, included, accountEmails, onEmailChange, onSaveEmail }: {
-  group: AccountGroup; included: FieldConfig[];
+function AccountPreviewCard({ plan, accountEmails, onEmailChange, onSaveEmail }: {
+  plan: GroupPlan;
   accountEmails: Record<string, string>;
   onEmailChange: (account: string, email: string) => void;
   onSaveEmail: (account: string) => void;
 }) {
   const [expanded, setExpanded] = useState(true);
+  const { group } = plan;
   const email = accountEmails[group.partnerAccount] || '';
   const hasEmail = !!email;
-  const borderColor = hasEmail ? 'border-l-emerald-500' : 'border-l-amber-500';
+  const borderColor = plan.needsReview ? 'border-l-orange-500' : hasEmail ? 'border-l-emerald-500' : 'border-l-amber-500';
 
   return (
     <div className={`bg-white border border-gray-200 rounded-lg shadow-sm border-l-4 ${borderColor} overflow-hidden`}>
       <div className="px-4 py-3 flex items-center justify-between cursor-pointer" onClick={() => setExpanded(!expanded)}>
         <div>
-          <div className="font-bold text-gray-900">{group.partnerAccount}</div>
-          <div className="text-xs text-gray-500 mt-0.5">{group.lanes.length} lane{group.lanes.length !== 1 ? 's' : ''} &middot; 1 new quote to be created</div>
+          <div className="flex items-center gap-2">
+            <span className="font-bold text-gray-900">{group.partnerAccount}</span>
+            {plan.needsReview && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-semibold">
+                <AlertTriangle className="w-3 h-3" /> Pending review &middot; will not be emailed
+              </span>
+            )}
+          </div>
+          <div className="text-xs text-gray-500 mt-0.5">{group.lanes.length} lane{group.lanes.length !== 1 ? 's' : ''} &middot; 1 new quote to be created{plan.needsReview ? ', kept In Progress for manual review' : ''}</div>
         </div>
         <div className="flex items-center gap-3">
           {hasEmail ? (
@@ -666,48 +773,76 @@ function AccountPreviewCard({ group, included, accountEmails, onEmailChange, onS
 
       {expanded && (
         <div className="px-4 pb-4 space-y-3">
-          {group.lanes.map((lane, i) => {
-            const currentTotal = calculateLaneTotal(lane);
-            const updated = applyUpdates(lane, included);
-            const newTotal = calculateLaneTotal(updated);
+          {plan.lanes.map((lanePlan, i) => {
+            const { lane, result } = lanePlan;
+            const newTotal = result.newTotals.laneTotal;
+            const totalDiff = newTotal - lanePlan.currentTotal;
             return (
-              <div key={lane.id} className="border border-gray-100 rounded p-3">
-                <div className="text-xs font-medium text-gray-700 mb-2">
-                  Lane {i + 1} &mdash; {lane.origin_city} {'\u2192'} {lane.destination_city} {lane.border_crossing ? `| ${lane.border_crossing}` : ''}
+              <div key={lane.id} className={`border rounded p-3 ${result.needsReview ? 'border-amber-200' : 'border-gray-100'}`}>
+                <div className="flex items-center justify-between gap-3 mb-2">
+                  <div className="text-xs font-medium text-gray-700">
+                    Lane {i + 1} &mdash; {lane.origin_city} {'\u2192'} {lane.destination_city} {lane.border_crossing ? `| ${lane.border_crossing}` : ''}
+                  </div>
+                  <div className="text-[11px] text-gray-400 flex-shrink-0">
+                    {lane.service_type || 'No service type'} &middot; {lane.trip_type || 'One Way'} &middot; {lane.currency_code || 'USD'}
+                  </div>
                 </div>
-                <table className="w-full text-[11px]">
+                <table className="w-full table-fixed text-[11px]">
                   <thead>
                     <tr className="text-gray-500 border-b border-gray-100">
                       <th className="text-left py-1 font-medium">Field</th>
-                      <th className="text-right py-1 font-medium">Current</th>
-                      <th className="text-right py-1 font-medium">New</th>
-                      <th className="text-right py-1 font-medium">Change</th>
+                      <th className="text-right py-1 font-medium w-28">Current</th>
+                      <th className="text-right py-1 font-medium w-28">New</th>
+                      <th className="text-right py-1 font-medium w-32">Change</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {included.map(fc => {
-                      const curr = Number((lane as Record<string, unknown>)[fc.fieldKey]) || 0;
-                      const nv = Number((updated as Record<string, unknown>)[fc.fieldKey]) || 0;
-                      const diff = nv - curr;
-                      const pct = curr > 0 ? (diff / curr * 100) : 0;
+                    {result.outcomes.map(outcome => {
+                      const format = PER_MILE_FIELDS.has(outcome.fieldKey) ? perMile : money;
+                      if (!outcome.applied) {
+                        const tone = outcome.review ? 'text-amber-700' : 'text-gray-400';
+                        return (
+                          <tr key={outcome.fieldKey} className={`border-b border-gray-50 ${outcome.review ? 'bg-amber-50/60' : ''}`}>
+                            <td className="py-1 text-gray-700">
+                              {outcome.fieldLabel}
+                              <div className={tone}>{outcome.reason}</div>
+                            </td>
+                            <td className="py-1 text-right text-gray-600 align-top">{format(outcome.current)}</td>
+                            <td className="py-1 text-right text-gray-600 align-top">{format(outcome.next)}</td>
+                            <td className={`py-1 text-right font-semibold align-top ${tone}`}>Not applied</td>
+                          </tr>
+                        );
+                      }
+                      const diff = outcome.next - outcome.current;
+                      const pct = outcome.current > 0 ? (diff / outcome.current) * 100 : 0;
                       return (
-                        <tr key={fc.fieldKey} className="border-b border-gray-50">
-                          <td className="py-1 text-gray-700">{fc.fieldLabel}</td>
-                          <td className="py-1 text-right text-gray-600">${curr.toFixed(2)}</td>
-                          <td className="py-1 text-right font-semibold text-gray-900">${nv.toFixed(2)}</td>
-                          <td className={`py-1 text-right font-medium ${diff > 0 ? 'text-emerald-600' : diff < 0 ? 'text-red-600' : 'text-gray-400'}`}>
-                            {diff > 0 ? '+' : ''}{fc.valueType === 'percentage' ? `${pct.toFixed(1)}%` : `$${diff.toFixed(2)}`}
+                        <tr key={outcome.fieldKey} className="border-b border-gray-50">
+                          <td className="py-1 text-gray-700">{outcome.fieldLabel}</td>
+                          <td className="py-1 text-right text-gray-600">{format(outcome.current)}</td>
+                          <td className="py-1 text-right font-semibold text-gray-900">{format(outcome.next)}</td>
+                          <td className={`py-1 text-right font-medium ${changeColor(diff)}`}>
+                            {outcome.valueType === 'percentage' ? `${diff > 0 ? '+' : ''}${pct.toFixed(1)}%` : signed(diff, format)}
                           </td>
+                        </tr>
+                      );
+                    })}
+                    {result.derived.map(row => {
+                      const format = row.label.includes('Per Mile') ? perMile : money;
+                      const diff = row.next - row.current;
+                      return (
+                        <tr key={row.label} className="border-b border-gray-50 text-gray-500">
+                          <td className="py-1 italic">{row.label} <span className="text-gray-400">(recalculated)</span></td>
+                          <td className="py-1 text-right">{format(row.current)}</td>
+                          <td className="py-1 text-right text-gray-700">{format(row.next)}</td>
+                          <td className={`py-1 text-right ${changeColor(diff)}`}>{signed(diff, format)}</td>
                         </tr>
                       );
                     })}
                     <tr className="font-semibold">
                       <td className="py-1 text-gray-900">Lane Total</td>
-                      <td className="py-1 text-right text-gray-600">${currentTotal.toFixed(2)}</td>
-                      <td className="py-1 text-right text-gray-900">${newTotal.toFixed(2)}</td>
-                      <td className={`py-1 text-right ${newTotal - currentTotal > 0 ? 'text-emerald-600' : newTotal - currentTotal < 0 ? 'text-red-600' : 'text-gray-400'}`}>
-                        {newTotal - currentTotal > 0 ? '+' : ''}${(newTotal - currentTotal).toFixed(2)}
-                      </td>
+                      <td className="py-1 text-right text-gray-600">{money(lanePlan.currentTotal)}</td>
+                      <td className="py-1 text-right text-gray-900">{money(newTotal)}</td>
+                      <td className={`py-1 text-right ${changeColor(totalDiff)}`}>{signed(totalDiff, money)}</td>
                     </tr>
                   </tbody>
                 </table>
@@ -720,17 +855,18 @@ function AccountPreviewCard({ group, included, accountEmails, onEmailChange, onS
   );
 }
 
-/* ====================== STEP 4 — PROCESSING ====================== */
+/* ====================== STEP 4 - PROCESSING ====================== */
 
-function ProcessingStep({ accountGroups, results, currentProcessing, done, onBack, onViewLog, onRunAnother }: {
+function ProcessingStep({ accountGroups, results, currentProcessing, done, onBack, onViewLog, onOpenQuote, onRunAnother }: {
   accountGroups: AccountGroup[]; results: MassUpdateResult[];
   currentProcessing: string; done: boolean;
-  onBack: () => void; onViewLog: () => void; onRunAnother: () => void;
+  onBack: () => void; onViewLog: () => void; onOpenQuote?: (quoteId: string) => void; onRunAnother: () => void;
 }) {
   const completed = results.length;
   const total = accountGroups.length;
   const successCount = results.filter(r => r.status === 'success').length;
   const flaggedCount = results.filter(r => r.status === 'flagged').length;
+  const reviewResults = results.filter(r => r.status === 'review');
   const errorCount = results.filter(r => r.status === 'error').length;
 
   if (done) {
@@ -742,9 +878,30 @@ function ProcessingStep({ accountGroups, results, currentProcessing, done, onBac
           <div className="grid grid-cols-2 gap-3 mb-6 text-left max-w-sm mx-auto">
             <div className="text-sm text-gray-600">Quotes created:</div><div className="text-sm font-bold text-gray-900">{results.filter(r => r.quoteId).length}</div>
             <div className="text-sm text-gray-600">PDFs emailed:</div><div className="text-sm font-bold text-gray-900">{successCount}</div>
+            <div className="text-sm text-gray-600">Pending review (not sent):</div><div className="text-sm font-bold text-amber-600">{reviewResults.length}</div>
             <div className="text-sm text-gray-600">Flagged (no email):</div><div className="text-sm font-bold text-amber-600">{flaggedCount}</div>
             <div className="text-sm text-gray-600">Failures:</div><div className="text-sm font-bold text-red-600">{errorCount}</div>
           </div>
+
+          {reviewResults.length > 0 && (
+            <div className="mb-4 text-left bg-amber-50 border border-amber-200 rounded-lg p-3">
+              <div className="text-xs font-bold text-amber-800 uppercase mb-1">Pending review &mdash; not sent to the customer</div>
+              <p className="text-xs text-amber-800 mb-2">These quotes were created and left In Progress. Open each one, review the lanes listed below and send it to the customer manually.</p>
+              {reviewResults.map((r, i) => (
+                <div key={r.quoteId || i} className="mb-2 last:mb-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-gray-900">{r.account} &middot; {r.quoteNumber || 'Quote'}</span>
+                    {onOpenQuote && r.quoteId && (
+                      <button onClick={() => onOpenQuote(r.quoteId as string)} className="text-xs font-medium text-blue-600 hover:underline flex-shrink-0">Open quote</button>
+                    )}
+                  </div>
+                  <ul className="mt-0.5 list-disc pl-4 text-[11px] text-amber-900 space-y-0.5">
+                    {(r.reviewNotes || []).map((note, n) => <li key={n}>{note}</li>)}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          )}
 
           {errorCount > 0 && (
             <div className="mb-4 text-left bg-red-50 border border-red-200 rounded-lg p-3">
@@ -777,7 +934,7 @@ function ProcessingStep({ accountGroups, results, currentProcessing, done, onBac
               <div key={g.partnerAccount} className="flex items-center gap-3 py-1.5">
                 <div className="w-5 h-5 flex items-center justify-center">
                   {result?.status === 'success' ? <CheckCircle className="w-4 h-4 text-emerald-500" /> :
-                   result?.status === 'flagged' ? <AlertTriangle className="w-4 h-4 text-amber-500" /> :
+                   result?.status === 'flagged' || result?.status === 'review' ? <AlertTriangle className="w-4 h-4 text-amber-500" /> :
                    result?.status === 'error' ? <XCircle className="w-4 h-4 text-red-500" /> :
                    isCurrent ? <Loader2 className="w-4 h-4 animate-spin text-blue-500" /> :
                    <div className="w-3 h-3 rounded-full bg-gray-300" />}
@@ -787,6 +944,7 @@ function ProcessingStep({ accountGroups, results, currentProcessing, done, onBac
                   <span className="text-xs text-gray-400 ml-2">
                     {result?.status === 'success' ? `Quote created \u00B7 Email sent` :
                      result?.status === 'flagged' ? `Quote created \u00B7 No email` :
+                     result?.status === 'review' ? `Quote created \u00B7 Pending review, not sent` :
                      result?.status === 'error' ? result.error :
                      isCurrent ? 'Creating quote...' : 'Waiting...'}
                   </span>
@@ -811,16 +969,6 @@ function ProcessingStep({ accountGroups, results, currentProcessing, done, onBac
 
 /* ====================== HELPERS ====================== */
 
-function applyUpdates(lane: LaneWithQuote, included: FieldConfig[]): Partial<QuoteLane> {
-  const updated: Record<string, unknown> = { ...lane };
-  delete updated.quotes;
-  for (const fc of included) {
-    const currentVal = Number((lane as Record<string, unknown>)[fc.fieldKey]) || 0;
-    updated[fc.fieldKey] = calculateNewValue(currentVal, fc.operation, fc.valueType, fc.value);
-  }
-  return updated as Partial<QuoteLane>;
-}
-
 function buildAccountGroups(lanes: LaneWithQuote[], emails: Record<string, string>): AccountGroup[] {
   const map = new Map<string, LaneWithQuote[]>();
   for (const lane of lanes) {
@@ -837,6 +985,25 @@ function buildAccountGroups(lanes: LaneWithQuote[], emails: Record<string, strin
       originalQuoteId: sorted[0]?.quote_id || '',
     };
   });
+}
+
+/** Fuel programs of the accounts that have one. Accounts missing from the map have no program. */
+async function fetchFuelPrograms(): Promise<ProgramMap> {
+  const { data } = await supabase
+    .from('accounts')
+    .select('account_name, customer_fuel_program, fuel_program_type, fuel_program_method, fuel_rate_per_mile')
+    .eq('customer_fuel_program', true);
+  const programs: ProgramMap = {};
+  for (const row of data || []) {
+    if (!row.account_name) continue;
+    programs[row.account_name] = {
+      customer_fuel_program: true,
+      fuel_program_type: row.fuel_program_type || 'FRPM',
+      fuel_program_method: row.fuel_program_method || 'per_mile',
+      fuel_rate_per_mile: Number(row.fuel_rate_per_mile) || 0,
+    };
+  }
+  return programs;
 }
 
 async function fetchFilteredLanes(filters: FilterState): Promise<LaneWithQuote[]> {
@@ -881,7 +1048,7 @@ async function fetchFilteredLanes(filters: FilterState): Promise<LaneWithQuote[]
 }
 
 async function runMassUpdate(
-  accountGroups: AccountGroup[],
+  groupPlans: GroupPlan[],
   fieldConfigs: FieldConfig[],
   runBy: string,
   currentFilters: FilterState,
@@ -889,42 +1056,62 @@ async function runMassUpdate(
   setResults: (r: MassUpdateResult[]) => void,
 ): Promise<MassUpdateResult[]> {
   const results: MassUpdateResult[] = [];
-  const included = fieldConfigs.filter(f => f.included && f.value > 0);
 
-  for (const group of accountGroups) {
+  for (const plan of groupPlans) {
+    const group = plan.group;
     setCurrentProcessing(group.partnerAccount);
     try {
       const newQuoteId = await createMassUpdateQuote(group);
-      await createUpdatedLanes(newQuoteId, group.lanes, included);
-
-      const token = generateReviewToken();
-      const expiresAt = new Date();
-      expiresAt.setDate(expiresAt.getDate() + 30);
-
-      await supabase.from('quotes').update({
-        review_token: token,
-        token_generated_at: new Date().toISOString(),
-        token_expires_at: expiresAt.toISOString(),
-        customer_review_status: 'pending',
-        customer_email: group.email || '',
-        stage: 'Sent to Customer',
-      }).eq('id', newQuoteId);
+      await createUpdatedLanes(newQuoteId, plan.lanes);
 
       let emailSent = false;
-      if (group.email) {
-        try {
-          await supabase.functions.invoke('send-quote-email', {
-            body: {
-              type: 'send_to_customer',
-              quoteId: newQuoteId,
-              customerEmail: group.email,
-              customerName: group.partnerAccount,
-              personalMessage: 'This is an automated mass price update notification for your current lanes with TransMex.',
-            }
-          });
-          emailSent = true;
-        } catch {
-          // Email send failed but quote was created
+
+      if (plan.needsReview) {
+        // At least one change could not be applied: keep the quote for a manual review, do not send it
+        const ownerName = group.lanes[0]?.quotes?.owner_name || runBy;
+        await supabase.from('quotes').update({
+          customer_email: group.email || '',
+          stage: 'In Progress',
+        }).eq('id', newQuoteId);
+
+        const shown = plan.reviewNotes.slice(0, 25);
+        const more = plan.reviewNotes.length - shown.length;
+        await supabase.from('quote_history').insert({
+          quote_id: newQuoteId,
+          date: new Date().toISOString(),
+          user_name: ownerName,
+          action: 'Mass Update - Pending Review',
+          notes: `Created by Mass Update and NOT sent to the customer. Review the lanes and send the quote manually. ${shown.join(' | ')}${more > 0 ? ` | and ${more} more` : ''}`,
+        });
+      } else {
+        const token = generateReviewToken();
+        const expiresAt = new Date();
+        expiresAt.setDate(expiresAt.getDate() + 30);
+
+        await supabase.from('quotes').update({
+          review_token: token,
+          token_generated_at: new Date().toISOString(),
+          token_expires_at: expiresAt.toISOString(),
+          customer_review_status: 'pending',
+          customer_email: group.email || '',
+          stage: 'Sent to Customer',
+        }).eq('id', newQuoteId);
+
+        if (group.email) {
+          try {
+            await supabase.functions.invoke('send-quote-email', {
+              body: {
+                type: 'send_to_customer',
+                quoteId: newQuoteId,
+                customerEmail: group.email,
+                customerName: group.partnerAccount,
+                personalMessage: 'This is an automated mass price update notification for your current lanes with TransMex.',
+              }
+            });
+            emailSent = true;
+          } catch {
+            // Email send failed but quote was created
+          }
         }
       }
 
@@ -937,7 +1124,8 @@ async function runMassUpdate(
         lanesCount: group.lanes.length,
         email: group.email || '',
         emailSent,
-        status: emailSent ? 'success' : 'flagged',
+        status: plan.needsReview ? 'review' : emailSent ? 'success' : 'flagged',
+        reviewNotes: plan.needsReview ? plan.reviewNotes : undefined,
       });
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Unknown error';
@@ -959,10 +1147,10 @@ async function runMassUpdate(
     run_by: runBy,
     filter_criteria: currentFilters,
     fields_modified: fieldConfigs.filter(f => f.included),
-    total_lanes_selected: accountGroups.reduce((s, g) => s + g.lanes.length, 0),
+    total_lanes_selected: groupPlans.reduce((s, p) => s + p.lanes.length, 0),
     total_quotes_created: results.filter(r => r.quoteId).length,
     total_emails_sent: results.filter(r => r.emailSent).length,
-    total_emails_flagged: results.filter(r => r.status === 'flagged').length,
+    total_emails_flagged: results.filter(r => r.status === 'flagged' || r.status === 'review').length,
     results,
   });
 
@@ -1019,7 +1207,8 @@ async function createMassUpdateQuote(group: AccountGroup): Promise<string> {
   return newQuote.id;
 }
 
-async function createUpdatedLanes(newQuoteId: string, originalLanes: LaneWithQuote[], included: FieldConfig[]): Promise<void> {
+/** Inserts the lanes of the new quote with every changed and recalculated value (see applyMassUpdate). */
+async function createUpdatedLanes(newQuoteId: string, lanePlans: LanePlan[]): Promise<void> {
   const LANE_FIELDS_TO_COPY = [
     'origin_city', 'destination_city', 'border_crossing', 'border_crossing_fee', 'border_crossing_rate',
     'us_rate', 'mx_rate', 'equipment_type', 'effective_from_date', 'effective_to_date',
@@ -1028,7 +1217,7 @@ async function createUpdatedLanes(newQuoteId: string, originalLanes: LaneWithQuo
     'requested_discount_percent', 'requested_price', 'un_number', 'us_fuel_rate', 'us_miles',
     'us_rate_per_mile', 'volume', 'msds', 'weight', 'dimensions', 'invoice_value',
     'temperature', 'temperature_unit', 'packaging', 'units_type', 'currency_type',
-    'trip_type', 'toll_rate', 'display_mode', 'rate_type', 'us_rate_type', 'mx_rate_type',
+    'trip_type', 'is_primary_lane', 'toll_rate', 'display_mode', 'rate_type', 'us_rate_type', 'mx_rate_type',
     'lane_type', 'priority', 'type_of_service', 'target', 'product', 'tarps',
     'vin_dimensions', 'number_of_vins', 'live_load_or_drop', 'service_type',
     'split_billing_group', 'split_billing_index', 'accessorials_amount', 'accessorials_list',
@@ -1039,7 +1228,8 @@ async function createUpdatedLanes(newQuoteId: string, originalLanes: LaneWithQuo
     'estimated_total_mx_section', 'us_fuel_difference', 'mx_fuel_difference',
   ];
 
-  const newLanes = originalLanes.map((lane, index) => {
+  const newLanes = lanePlans.map((plan, index) => {
+    const source = plan.result.lane as unknown as Record<string, unknown>;
     const row: Record<string, unknown> = {
       quote_id: newQuoteId,
       sort_order: index + 1,
@@ -1048,13 +1238,8 @@ async function createUpdatedLanes(newQuoteId: string, originalLanes: LaneWithQuo
     };
 
     for (const field of LANE_FIELDS_TO_COPY) {
-      const val = (lane as Record<string, unknown>)[field];
+      const val = source[field];
       if (val !== undefined) row[field] = val;
-    }
-
-    for (const fc of included) {
-      const currentVal = Number((lane as Record<string, unknown>)[fc.fieldKey]) || 0;
-      row[fc.fieldKey] = calculateNewValue(currentVal, fc.operation, fc.valueType, fc.value);
     }
 
     return row;

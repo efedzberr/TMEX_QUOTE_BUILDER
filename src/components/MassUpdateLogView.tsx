@@ -33,7 +33,8 @@ interface LogResult {
   lanesCount: number;
   email: string;
   emailSent: boolean;
-  status: 'success' | 'flagged' | 'error';
+  status: 'success' | 'flagged' | 'review' | 'error';
+  reviewNotes?: string[];
   error?: string;
 }
 
@@ -102,7 +103,7 @@ export function MassUpdateLogView() {
             {logs.map(log => {
               const isExpanded = expandedId === log.id;
               const successCount = log.results.filter(r => r.status === 'success').length;
-              const flaggedCount = log.results.filter(r => r.status === 'flagged').length;
+              const flaggedCount = log.results.filter(r => r.status === 'flagged' || r.status === 'review').length;
               const errorCount = log.results.filter(r => r.status === 'error').length;
               const activeFilters = getActiveFilters(log.filter_criteria || {});
 
@@ -193,7 +194,14 @@ export function MassUpdateLogView() {
                             <tbody className="divide-y divide-gray-100">
                               {log.results.map((r, i) => (
                                 <tr key={i} className="hover:bg-gray-50">
-                                  <td className="px-3 py-2 font-medium text-gray-900">{r.account}</td>
+                                  <td className="px-3 py-2 font-medium text-gray-900">
+                                    {r.account}
+                                    {r.status === 'review' && r.reviewNotes && r.reviewNotes.length > 0 && (
+                                      <ul className="mt-1 list-disc pl-4 text-[11px] font-normal text-amber-800 space-y-0.5">
+                                        {r.reviewNotes.map((note, n) => <li key={n}>{note}</li>)}
+                                      </ul>
+                                    )}
+                                  </td>
                                   <td className="px-3 py-2 text-blue-600">{r.quoteNumber || '--'}</td>
                                   <td className="px-3 py-2 text-center text-gray-600">{r.lanesCount}</td>
                                   <td className="px-3 py-2 text-gray-500 max-w-[200px] truncate">{r.email || '--'}</td>
@@ -205,6 +213,10 @@ export function MassUpdateLogView() {
                                     ) : r.status === 'flagged' ? (
                                       <span className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-amber-50 text-amber-700 rounded-full text-[10px] font-medium">
                                         <AlertTriangle className="w-3 h-3" /> No Email
+                                      </span>
+                                    ) : r.status === 'review' ? (
+                                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-amber-100 text-amber-800 rounded-full text-[10px] font-medium whitespace-nowrap">
+                                        <AlertTriangle className="w-3 h-3" /> Pending Review
                                       </span>
                                     ) : (
                                       <span className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-red-50 text-red-700 rounded-full text-[10px] font-medium">
