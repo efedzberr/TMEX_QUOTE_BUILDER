@@ -167,10 +167,10 @@ function buildGroupPlans(groups: AccountGroup[], changes: MassUpdateChange[], pr
   });
 }
 
-const money = (value: number) => `${value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const money = (value: number) => '$' + value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 /** Per-mile amounts: at least 2 decimals, up to 4 */
-const perMile = (value: number) => `${value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
+const perMile = (value: number) => '$' + value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
 
 function signed(diff: number, format: (v: number) => string): string {
   if (diff === 0) return format(0);

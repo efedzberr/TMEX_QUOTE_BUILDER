@@ -276,7 +276,7 @@ function computeLaneCalcs(lane: QuoteLane): LaneCalcs {
   const isLoop = (lane.service_type || '').toLowerCase() === 'loop' || (lane.service_type || '').toLowerCase() === 'loop service';
   const isBCOnly = !!lane.border_crossing_only;
 
-  const usDisabled = isDomestic ? false : isLoop;
+  const usDisabled = isDomestic ? false : (isLoop && !isBCOnly);
   const mxDisabled = isDomestic || isBCOnly;
 
   const totalUSPortion = usDisabled ? 0 : totalUSFixed + totalUSVariable;
@@ -292,7 +292,7 @@ function computeLaneCalcs(lane: QuoteLane): LaneCalcs {
   let laneTotal: number;
   const svcType = (lane.service_type || '').toLowerCase();
   if (svcType === 'loop' || svcType === 'loop service') {
-    laneTotal = totalMXPortion + borderFee;
+    laneTotal = isBCOnly ? totalUSPortion + borderFee : totalMXPortion + borderFee;
   } else if (svcType === 'domestic') {
     laneTotal = totalUSPortion;
   } else {

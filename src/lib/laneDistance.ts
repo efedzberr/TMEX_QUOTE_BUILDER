@@ -111,12 +111,15 @@ export async function computeLaneMiles(l: Partial<RouteLike>, opts: { force?: bo
   };
 
   if (st === 'Loop') {
+    // Loop with Border Crossing Only: there is no US leg to measure, the user types the US miles
+    if (l.border_crossing_only) {
+      result.notes.push('Loop with Border Crossing Only: enter the US miles manually.');
+      return result;
+    }
     const mxCity = isMX(origin) && !origin?.is_border_crossing_city ? origin : isMX(destination) ? destination : null;
     const m = await legFor(mxCity);
-    if (m != null) {
-      if (l.border_crossing_only) result.us_miles = m;
-      else result.mx_miles = m;
-    } else result.notes.push('Distance could not be calculated; enter the miles manually.');
+    if (m != null) result.mx_miles = m;
+    else result.notes.push('Distance could not be calculated; enter the miles manually.');
     return result;
   }
 

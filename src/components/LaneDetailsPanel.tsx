@@ -330,17 +330,17 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
   }, [isD2DSBCircuit, lane.split_billing_group, lane.id]);
 
   useEffect(() => {
-    if (!isD2DSplitBilling || !lane.destination_city) return;
+    if (!(isD2DSplitBilling || isLoop) || !lane.destination_city) return;
     const lookupCountry = async () => {
       const { data } = await supabase
         .from('cities')
         .select('country_code')
         .eq('city_full_name', lane.destination_city)
-        .maybeSingle();
-      if (data) setDestinationCountryCode(normalizeCountryCode(data.country_code));
+        .limit(1);
+      if (data && data.length > 0) setDestinationCountryCode(normalizeCountryCode(data[0].country_code));
     };
     lookupCountry();
-  }, [isD2DSplitBilling, lane.destination_city]);
+  }, [isD2DSplitBilling, isLoop, lane.destination_city]);
 
   const buildLaneFormData = (l: QuoteLane) => ({
     origin_city: l.origin_city || '',
@@ -669,7 +669,7 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
     if (isLoop && prevOriginCountry.current && originCountryCode && prevOriginCountry.current !== originCountryCode) {
       if (originCountryCode === 'US') {
         setFormData(prev => ({ ...prev, mx_miles: 0, mx_rate: 0, mx_rate_per_mile: 0, mx_fuel_rate: 0, mx_fuel_included_in_line_haul: false }));
-      } else if (originCountryCode === 'MX') {
+      } else if (originCountryCode === 'MX' && !formData.border_crossing_only) {
         setFormData(prev => ({ ...prev, us_miles: 0, us_rate: 0, us_rate_per_mile: 0, us_fuel_rate: 0, us_fuel_included_in_line_haul: false }));
       }
     }
@@ -1016,7 +1016,7 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
     const effectiveFieldVis = isDomesticRTSecondary
       ? fieldVis
       : isSecondaryLane
-        ? { ...fieldVis, usFieldsDisabled: true }
+        ? { ...fieldVis, usFieldsDisabled: !formData.border_crossing_only }
         : fieldVis;
     const lane1Payload = buildSavePayload(formData, effectiveFieldVis, originCountryCode, selectedAccessorials, usAccessorials, mxAccessorials, stopsBefore, stopsAfter);
 
@@ -1029,6 +1029,7 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
         lane2Payload.destination_city = formData.origin_city;
         if (isLoop) {
           lane2Payload.border_crossing = formData.border_crossing;
+          lane2Payload.border_crossing_only = formData.border_crossing_only;
         }
         if (isDoorToDoor) {
           lane2Payload.border_crossing = formData.border_crossing;
@@ -1040,7 +1041,7 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
         }
         lane2Payload.origin_country_code = originCountryCode;
       }
-      if (isCircuit && isDoorToDoor) {
+      if (isCircuit && (isDoorToDoor || isLoop)) {
         lane2Payload.border_crossing_only = formData.border_crossing_only;
       }
       if (isCircuit && isDomestic) {
@@ -1054,7 +1055,7 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
       }
     }
 
-    if (isDoorToDoor && (isRoundTrip || isCircuit) && hasPairedLane && pairedLane && isSecondaryLane2 && !isD2DSplitBilling) {
+    if ((isDoorToDoor || isLoop) && (isRoundTrip || isCircuit) && hasPairedLane && pairedLane && isSecondaryLane2 && !isD2DSplitBilling) {
       if (!lane2Payload) lane2Payload = {};
       lane2Payload.border_crossing_only = formData.border_crossing_only;
     }
@@ -1504,7 +1505,7 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
                       onChange={(e) => {
                         const newVal = e.target.value === 'Yes';
                         handleChange('border_crossing_only', newVal);
-                        if (isDoorToDoor && (isRoundTrip || isCircuit) && !isD2DSplitBilling && pairedLane && onUpdatePairedLaneBCO) {
+                        if ((isDoorToDoor || isLoop) && (isRoundTrip || isCircuit) && !isD2DSplitBilling && pairedLane && onUpdatePairedLaneBCO) {
                           onUpdatePairedLaneBCO(pairedLane.id, newVal);
                         }
                       }}
@@ -1559,7 +1560,7 @@ export function LaneDetailsPanel({ lane, pairedLane, currency = 'USD', quote, lo
                   )}
                 </div>
               </div>
-              {isDoorToDoor && (isRoundTrip || isCircuit) && !isD2DSplitBilling && hasPairedLane && formData.border_crossing_only && (
+              {(isDoorToDoor || isLoop) && (isRoundTrip || isCircuit) && !isD2DSplitBilling && hasPairedLane && formData.border_crossing_only && (
                 <div className="mt-3 p-2.5 bg-blue-50 border border-blue-200 rounded text-xs text-blue-800 flex items-start gap-2">
                   <AlertCircle className="w-3.5 h-3.5 text-blue-500 flex-shrink-0 mt-0.5" />
                   <span>Border Crossing Only has been applied to both lanes in this {isRoundTrip ? 'Round Trip' : 'Circuit'} pair.</span>

@@ -1077,6 +1077,9 @@ export function QuoteLanes({
       if (editData.service_type === 'Door to Door' && editData.trip_type === 'Circuit') {
         lane2Data.border_crossing_only = editData.border_crossing_only;
       }
+      if (editData.service_type === 'Loop' && (editData.trip_type === 'Round Trip' || editData.trip_type === 'Circuit')) {
+        lane2Data.border_crossing_only = editData.border_crossing_only;
+      }
       if (editData.service_type === 'Domestic' && editData.trip_type === 'Round Trip') {
         lane2Data.origin_city = editData.destination_city;
         lane2Data.destination_city = editData.origin_city;

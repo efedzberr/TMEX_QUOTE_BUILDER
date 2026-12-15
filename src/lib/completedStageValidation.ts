@@ -96,7 +96,7 @@ function getFieldVisibilityForValidation(lane: Partial<QuoteLane>) {
   }
 
   if (serviceType === 'Loop') {
-    usFieldsDisabled = true;
+    usFieldsDisabled = !borderCrossingOnly;
     mxFieldsDisabled = false;
     borderCrossingDisabled = false;
     borderFeeDisabled = false;
